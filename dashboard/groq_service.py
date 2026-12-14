@@ -1,3 +1,4 @@
+
 import json
 
 from django.conf import settings
@@ -19,6 +20,13 @@ ANALYSIS_SCHEMA = {
     "properties": {
         "ats_score": {
             "type": "integer"
+        },
+
+        "matched_skills": {
+            "type": "array",
+            "items": {
+                "type": "string"
+            }
         },
 
         "strengths": {
@@ -52,6 +60,7 @@ ANALYSIS_SCHEMA = {
 
     "required": [
         "ats_score",
+        "matched_skills",
         "strengths",
         "missing_skills",
         "weaknesses",

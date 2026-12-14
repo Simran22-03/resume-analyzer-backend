@@ -1,15 +1,11 @@
 from io import BytesIO
+from pathlib import Path
 
+from django.conf import settings
 from django.http import FileResponse
-
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import getSampleStyleSheet
-from reportlab.platypus import (
-    SimpleDocTemplate,
-    Paragraph,
-    Spacer,
-)
-
+from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
 from rest_framework.permissions import IsAuthenticated
@@ -18,19 +14,256 @@ from rest_framework.response import Response
 from .models import ResumeBuilder
 from .serializers import ResumeBuilderSerializer
 from .groq_service import generate_professional_summary
+from email_automation.email_templates import resume_builder_email
+from email_automation.services import send_automated_email
+
+
+def _build_resume_pdf(resume):
+    buffer = BytesIO()
+    document = SimpleDocTemplate(
+        buffer,
+        pagesize=A4,
+        rightMargin=40,
+        leftMargin=40,
+        topMargin=40,
+        bottomMargin=40,
+    )
+    styles = getSampleStyleSheet()
+    story = []
+
+    # NAME
+    if resume.full_name:
+        story.append(Paragraph(resume.full_name, styles["Title"]))
+
+    # PROFESSIONAL TITLE
+    if resume.professional_title:
+        story.append(
+            Paragraph(
+                resume.professional_title,
+                styles["Heading2"],
+            )
+        )
+
+    # CONTACT
+    contact = []
+    if resume.email:
+        contact.append(resume.email)
+    if resume.phone:
+        contact.append(resume.phone)
+    if resume.location:
+        contact.append(resume.location)
+
+    if contact:
+        story.append(
+            Paragraph(
+                " | ".join(contact),
+                styles["Normal"],
+            )
+        )
+
+    story.append(Spacer(1, 15))
+
+    # SUMMARY
+    if resume.professional_summary:
+        story.append(
+            Paragraph(
+                "Professional Summary",
+                styles["Heading2"],
+            )
+        )
+        story.append(
+            Paragraph(
+                resume.professional_summary,
+                styles["Normal"],
+            )
+        )
+        story.append(Spacer(1, 10))
+
+    # EXPERIENCE
+    experiences = resume.experiences.all()
+
+    if experiences.exists():
+        story.append(
+            Paragraph(
+                "Work Experience",
+                styles["Heading2"],
+            )
+        )
+
+        for experience in experiences:
+            story.append(
+                Paragraph(
+                    f"<b>{experience.job_title}</b> - "
+                    f"{experience.company_name}",
+                    styles["Normal"],
+                )
+            )
+
+            if experience.location:
+                story.append(
+                    Paragraph(
+                        experience.location,
+                        styles["Normal"],
+                    )
+                )
+
+            if experience.start_date or experience.end_date:
+                if experience.currently_working:
+                    dates = f"{experience.start_date} - Present"
+                else:
+                    dates = (
+                        f"{experience.start_date} - "
+                        f"{experience.end_date}"
+                    )
+
+                story.append(
+                    Paragraph(
+                        dates,
+                        styles["Normal"],
+                    )
+                )
+
+            if experience.responsibilities:
+                story.append(
+                    Paragraph(
+                        experience.responsibilities,
+                        styles["Normal"],
+                    )
+                )
+
+            story.append(Spacer(1, 8))
+
+    # EDUCATION
+    education = resume.education.all()
+
+    if education.exists():
+        story.append(
+            Paragraph(
+                "Education",
+                styles["Heading2"],
+            )
+        )
+
+        for item in education:
+            story.append(
+                Paragraph(
+                    f"<b>{item.degree}</b> - "
+                    f"{item.institution}",
+                    styles["Normal"],
+                )
+            )
+
+            if item.location:
+                story.append(
+                    Paragraph(
+                        item.location,
+                        styles["Normal"],
+                    )
+                )
+
+            if item.start_date or item.end_date:
+                story.append(
+                    Paragraph(
+                        f"{item.start_date} - {item.end_date}",
+                        styles["Normal"],
+                    )
+                )
+
+            if item.description:
+                story.append(
+                    Paragraph(
+                        item.description,
+                        styles["Normal"],
+                    )
+                )
+
+            story.append(Spacer(1, 8))
+
+    # SKILLS
+    skills = resume.skills.all()
+
+    if skills.exists():
+        story.append(
+            Paragraph(
+                "Skills",
+                styles["Heading2"],
+            )
+        )
+
+        skill_names = [skill.name for skill in skills]
+
+        story.append(
+            Paragraph(
+                ", ".join(skill_names),
+                styles["Normal"],
+            )
+        )
+
+        story.append(Spacer(1, 10))
+
+    # PROJECTS
+    projects = resume.projects.all()
+
+    if projects.exists():
+        story.append(
+            Paragraph(
+                "Projects",
+                styles["Heading2"],
+            )
+        )
+
+        for project in projects:
+            story.append(
+                Paragraph(
+                    f"<b>{project.name}</b>",
+                    styles["Normal"],
+                )
+            )
+
+            if project.description:
+                story.append(
+                    Paragraph(
+                        project.description,
+                        styles["Normal"],
+                    )
+                )
+
+            if project.technologies:
+                story.append(
+                    Paragraph(
+                        f"Technologies: {project.technologies}",
+                        styles["Normal"],
+                    )
+                )
+
+            if project.project_url:
+                story.append(
+                    Paragraph(
+                        project.project_url,
+                        styles["Normal"],
+                    )
+                )
+
+            story.append(Spacer(1, 8))
+
+    document.build(story)
+    buffer.seek(0)
+
+    filename = (
+        resume.title.replace(" ", "_")
+        if resume.title
+        else f"resume_{resume.id}"
+    )
+
+    return buffer, filename
 
 
 class ResumeBuilderViewSet(viewsets.ModelViewSet):
-
     serializer_class = ResumeBuilderSerializer
     permission_classes = [IsAuthenticated]
 
-    # =========================================================
     # QUERYSET
-    # =========================================================
-
     def get_queryset(self):
-
         return (
             ResumeBuilder.objects
             .filter(user=self.request.user)
@@ -43,29 +276,13 @@ class ResumeBuilderViewSet(viewsets.ModelViewSet):
             .order_by("-updated_at")
         )
 
-    # =========================================================
     # CREATE
-    # =========================================================
-
     def perform_create(self, serializer):
+        serializer.save(user=self.request.user)
 
-        serializer.save(
-            user=self.request.user
-        )
-
-    # =========================================================
     # DELETE
-    # =========================================================
-
-    def destroy(
-        self,
-        request,
-        *args,
-        **kwargs,
-    ):
-
+    def destroy(self, request, *args, **kwargs):
         resume = self.get_object()
-
         resume.delete()
 
         return Response(
@@ -75,25 +292,17 @@ class ResumeBuilderViewSet(viewsets.ModelViewSet):
             status=status.HTTP_200_OK,
         )
 
-    # =========================================================
     # GENERATE RESUME
-    # =========================================================
-
     @action(
+
         detail=True,
         methods=["post"],
         url_path="generate",
     )
-    def generate(
-        self,
-        request,
-        pk=None,
-    ):
-
+    def generate(self, request, pk=None):
         resume = self.get_object()
 
         resume.is_generated = True
-
         resume.save(
             update_fields=[
                 "is_generated",
@@ -101,9 +310,107 @@ class ResumeBuilderViewSet(viewsets.ModelViewSet):
             ]
         )
 
-        serializer = self.get_serializer(
-            resume
-        )
+        try:
+            # -------------------------------------------------
+            # BUILD RESUME PDF
+            # -------------------------------------------------
+            pdf_buffer, filename = _build_resume_pdf(resume)
+
+            reports_directory = (
+                Path(settings.BASE_DIR)
+                / "media"
+                / "email_reports"
+            )
+
+            reports_directory.mkdir(
+                parents=True,
+                exist_ok=True,
+            )
+
+            report_path = (
+                reports_directory
+                / f"resume_builder_{resume.id}.pdf"
+            )
+
+            report_path.write_bytes(
+                pdf_buffer.getvalue()
+            )
+
+            # -------------------------------------------------
+            # EMAIL DEBUG
+            # -------------------------------------------------
+            print(
+                "\n========== RESUME BUILDER EMAIL =========="
+            )
+
+            print(
+                "RESUME BUILDER EMAIL: STARTING"
+            )
+
+            print(
+                f"RECIPIENT: {request.user.email}"
+            )
+
+            print(
+                f"ATTACHMENT: {report_path}"
+            )
+
+            print(
+                f"ATTACHMENT EXISTS: {report_path.exists()}"
+            )
+
+            # -------------------------------------------------
+            # CREATE EMAIL
+            # -------------------------------------------------
+            subject, message = resume_builder_email(
+                user_name=request.user.first_name
+                or "User"
+            )
+
+            # -------------------------------------------------
+            # SEND EMAIL THROUGH MCP
+            # -------------------------------------------------
+            result = send_automated_email(
+                recipient_email=request.user.email,
+                subject=subject,
+                message=message,
+                attachment_path=str(report_path),
+            )
+
+            print(
+                f"MCP EMAIL RESULT: {result}"
+            )
+
+            print(
+                "RESUME BUILDER EMAIL: SENT"
+            )
+
+            print(
+                "==========================================\n"
+            )
+
+        except Exception as exc:
+            import traceback
+
+            print(
+                "\n========== RESUME BUILDER EMAIL FAILED =========="
+            )
+
+            print(
+                f"ERROR TYPE: {type(exc).__name__}"
+            )
+
+            print(
+                f"ERROR: {exc}"
+            )
+
+            traceback.print_exc()
+
+            print(
+                "==================================================\n"
+            )
+
+        serializer = self.get_serializer(resume)
 
         return Response(
             {
@@ -113,32 +420,13 @@ class ResumeBuilderViewSet(viewsets.ModelViewSet):
             status=status.HTTP_200_OK,
         )
 
-    # =========================================================
     # AI PROFESSIONAL SUMMARY
-    #
-    # IMPORTANT:
-    #
-    # detail=False
-    #
-    # Because the resume does NOT exist yet when the user
-    # generates the professional summary.
-    #
-    # Endpoint:
-    #
-    # POST /api/resume-builder/resumes/generate-summary/
-    #
-    # =========================================================
-
     @action(
         detail=False,
         methods=["post"],
         url_path="generate-summary",
     )
-    def generate_summary(
-        self,
-        request,
-    ):
-
+    def generate_summary(self, request):
         job_description = str(
             request.data.get(
                 "job_description",
@@ -146,12 +434,7 @@ class ResumeBuilderViewSet(viewsets.ModelViewSet):
             )
         ).strip()
 
-        # -----------------------------------------------------
-        # Validate job description
-        # -----------------------------------------------------
-
         if not job_description:
-
             return Response(
                 {
                     "message": (
@@ -162,10 +445,7 @@ class ResumeBuilderViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        # -----------------------------------------------------
-        # Resume information coming from frontend
-        # -----------------------------------------------------
-
+        # RESUME INFORMATION
         name = str(
             request.data.get(
                 "full_name",
@@ -200,18 +480,12 @@ class ResumeBuilderViewSet(viewsets.ModelViewSet):
             [],
         )
 
-        # -----------------------------------------------------
-        # Convert skills into text
-        # -----------------------------------------------------
-
+        # SKILLS
         if isinstance(skills, list):
-
             skill_names = []
 
             for skill in skills:
-
                 if isinstance(skill, dict):
-
                     skill_name = str(
                         skill.get(
                             "name",
@@ -223,12 +497,8 @@ class ResumeBuilderViewSet(viewsets.ModelViewSet):
                         skill_names.append(
                             skill_name
                         )
-
                 else:
-
-                    skill_name = str(
-                        skill
-                    ).strip()
+                    skill_name = str(skill).strip()
 
                     if skill_name:
                         skill_names.append(
@@ -238,26 +508,16 @@ class ResumeBuilderViewSet(viewsets.ModelViewSet):
             skills_text = ", ".join(
                 skill_names
             )
-
         else:
-
             skills_text = str(
                 skills
             ).strip()
 
-        # -----------------------------------------------------
-        # Convert experience into text
-        # -----------------------------------------------------
-
+        # EXPERIENCE
         experience_lines = []
 
-        if isinstance(
-            experiences,
-            list,
-        ):
-
+        if isinstance(experiences, list):
             for experience in experiences:
-
                 if not isinstance(
                     experience,
                     dict,
@@ -304,7 +564,6 @@ class ResumeBuilderViewSet(viewsets.ModelViewSet):
                     or company_name
                     or responsibilities
                 ):
-
                     experience_lines.append(
                         (
                             f"{job_title} at "
@@ -318,19 +577,11 @@ class ResumeBuilderViewSet(viewsets.ModelViewSet):
             experience_lines
         )
 
-        # -----------------------------------------------------
-        # Convert education into text
-        # -----------------------------------------------------
-
+        # EDUCATION
         education_lines = []
 
-        if isinstance(
-            education,
-            list,
-        ):
-
+        if isinstance(education, list):
             for item in education:
-
                 if not isinstance(
                     item,
                     dict,
@@ -377,7 +628,6 @@ class ResumeBuilderViewSet(viewsets.ModelViewSet):
                     or institution
                     or description
                 ):
-
                     education_lines.append(
                         (
                             f"{degree} at "
@@ -391,19 +641,11 @@ class ResumeBuilderViewSet(viewsets.ModelViewSet):
             education_lines
         )
 
-        # -----------------------------------------------------
-        # Convert projects into text
-        # -----------------------------------------------------
-
+        # PROJECTS
         project_lines = []
 
-        if isinstance(
-            projects,
-            list,
-        ):
-
+        if isinstance(projects, list):
             for project in projects:
-
                 if not isinstance(
                     project,
                     dict,
@@ -436,7 +678,6 @@ class ResumeBuilderViewSet(viewsets.ModelViewSet):
                     or description
                     or technologies
                 ):
-
                     project_lines.append(
                         (
                             f"{project_name}: "
@@ -450,26 +691,19 @@ class ResumeBuilderViewSet(viewsets.ModelViewSet):
             project_lines
         )
 
-        # -----------------------------------------------------
         # CALL GROQ
-        # -----------------------------------------------------
-
         try:
-
-            summary = (
-                generate_professional_summary(
-                    job_description=job_description,
-                    name=name,
-                    professional_title=professional_title,
-                    skills=skills_text,
-                    experience=experience_text,
-                    education=education_text,
-                    projects=project_text,
-                )
+            summary = generate_professional_summary(
+                job_description=job_description,
+                name=name,
+                professional_title=professional_title,
+                skills=skills_text,
+                experience=experience_text,
+                education=education_text,
+                projects=project_text,
             )
 
         except Exception as error:
-
             print(
                 "\n========== AI SUMMARY ERROR =========="
             )
@@ -493,13 +727,6 @@ class ResumeBuilderViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
 
-        # -----------------------------------------------------
-        # RETURN SUMMARY
-        #
-        # We DON'T save it here because the resume has not
-        # been created yet.
-        # -----------------------------------------------------
-
         return Response(
             {
                 "message": (
@@ -511,359 +738,17 @@ class ResumeBuilderViewSet(viewsets.ModelViewSet):
             status=status.HTTP_200_OK,
         )
 
-    # =========================================================
     # DOWNLOAD
-    # =========================================================
-
     @action(
         detail=True,
         methods=["get"],
         url_path="download",
     )
-    def download(
-        self,
-        request,
-        pk=None,
-    ):
-
+    def download(self, request, pk=None):
         resume = self.get_object()
 
-        buffer = BytesIO()
-
-        document = SimpleDocTemplate(
-            buffer,
-            pagesize=A4,
-            rightMargin=40,
-            leftMargin=40,
-            topMargin=40,
-            bottomMargin=40,
-        )
-
-        styles = getSampleStyleSheet()
-
-        story = []
-
-        # -----------------------------------------------------
-        # NAME
-        # -----------------------------------------------------
-
-        if resume.full_name:
-
-            story.append(
-                Paragraph(
-                    resume.full_name,
-                    styles["Title"],
-                )
-            )
-
-        # -----------------------------------------------------
-        # PROFESSIONAL TITLE
-        # -----------------------------------------------------
-
-        if resume.professional_title:
-
-            story.append(
-                Paragraph(
-                    resume.professional_title,
-                    styles["Heading2"],
-                )
-            )
-
-        # -----------------------------------------------------
-        # CONTACT
-        # -----------------------------------------------------
-
-        contact = []
-
-        if resume.email:
-            contact.append(
-                resume.email
-            )
-
-        if resume.phone:
-            contact.append(
-                resume.phone
-            )
-
-        if resume.location:
-            contact.append(
-                resume.location
-            )
-
-        if contact:
-
-            story.append(
-                Paragraph(
-                    " | ".join(contact),
-                    styles["Normal"],
-                )
-            )
-
-        story.append(
-            Spacer(1, 15)
-        )
-
-        # -----------------------------------------------------
-        # SUMMARY
-        # -----------------------------------------------------
-
-        if resume.professional_summary:
-
-            story.append(
-                Paragraph(
-                    "Professional Summary",
-                    styles["Heading2"],
-                )
-            )
-
-            story.append(
-                Paragraph(
-                    resume.professional_summary,
-                    styles["Normal"],
-                )
-            )
-
-            story.append(
-                Spacer(1, 10)
-            )
-
-        # -----------------------------------------------------
-        # EXPERIENCE
-        # -----------------------------------------------------
-
-        experiences = (
-            resume.experiences.all()
-        )
-
-        if experiences.exists():
-
-            story.append(
-                Paragraph(
-                    "Work Experience",
-                    styles["Heading2"],
-                )
-            )
-
-            for experience in experiences:
-
-                story.append(
-                    Paragraph(
-                        f"<b>{experience.job_title}</b> - "
-                        f"{experience.company_name}",
-                        styles["Normal"],
-                    )
-                )
-
-                if experience.location:
-
-                    story.append(
-                        Paragraph(
-                            experience.location,
-                            styles["Normal"],
-                        )
-                    )
-
-                if (
-                    experience.start_date
-                    or experience.end_date
-                ):
-
-                    dates = (
-                        f"{experience.start_date} - "
-                        f"{experience.end_date}"
-                    )
-
-                    if experience.currently_working:
-
-                        dates = (
-                            f"{experience.start_date} "
-                            f"- Present"
-                        )
-
-                    story.append(
-                        Paragraph(
-                            dates,
-                            styles["Normal"],
-                        )
-                    )
-
-                if experience.responsibilities:
-
-                    story.append(
-                        Paragraph(
-                            experience.responsibilities,
-                            styles["Normal"],
-                        )
-                    )
-
-                story.append(
-                    Spacer(1, 8)
-                )
-
-        # -----------------------------------------------------
-        # EDUCATION
-        # -----------------------------------------------------
-
-        education = (
-            resume.education.all()
-        )
-
-        if education.exists():
-
-            story.append(
-                Paragraph(
-                    "Education",
-                    styles["Heading2"],
-                )
-            )
-
-            for item in education:
-
-                story.append(
-                    Paragraph(
-                        f"<b>{item.degree}</b> - "
-                        f"{item.institution}",
-                        styles["Normal"],
-                    )
-                )
-
-                if item.location:
-
-                    story.append(
-                        Paragraph(
-                            item.location,
-                            styles["Normal"],
-                        )
-                    )
-
-                if (
-                    item.start_date
-                    or item.end_date
-                ):
-
-                    story.append(
-                        Paragraph(
-                            f"{item.start_date} - "
-                            f"{item.end_date}",
-                            styles["Normal"],
-                        )
-                    )
-
-                if item.description:
-
-                    story.append(
-                        Paragraph(
-                            item.description,
-                            styles["Normal"],
-                        )
-                    )
-
-                story.append(
-                    Spacer(1, 8)
-                )
-
-        # -----------------------------------------------------
-        # SKILLS
-        # -----------------------------------------------------
-
-        skills = resume.skills.all()
-
-        if skills.exists():
-
-            story.append(
-                Paragraph(
-                    "Skills",
-                    styles["Heading2"],
-                )
-            )
-
-            skill_names = [
-                skill.name
-                for skill in skills
-            ]
-
-            story.append(
-                Paragraph(
-                    ", ".join(skill_names),
-                    styles["Normal"],
-                )
-            )
-
-            story.append(
-                Spacer(1, 10)
-            )
-
-        # -----------------------------------------------------
-        # PROJECTS
-        # -----------------------------------------------------
-
-        projects = resume.projects.all()
-
-        if projects.exists():
-
-            story.append(
-                Paragraph(
-                    "Projects",
-                    styles["Heading2"],
-                )
-            )
-
-            for project in projects:
-
-                story.append(
-                    Paragraph(
-                        f"<b>{project.name}</b>",
-                        styles["Normal"],
-                    )
-                )
-
-                if project.description:
-
-                    story.append(
-                        Paragraph(
-                            project.description,
-                            styles["Normal"],
-                        )
-                    )
-
-                if project.technologies:
-
-                    story.append(
-                        Paragraph(
-                            f"Technologies: "
-                            f"{project.technologies}",
-                            styles["Normal"],
-                        )
-                    )
-
-                if project.project_url:
-
-                    story.append(
-                        Paragraph(
-                            project.project_url,
-                            styles["Normal"],
-                        )
-                    )
-
-                story.append(
-                    Spacer(1, 8)
-                )
-
-        # -----------------------------------------------------
-        # BUILD PDF
-        # -----------------------------------------------------
-
-        document.build(story)
-
-        buffer.seek(0)
-
-        filename = (
-            resume.title.replace(
-                " ",
-                "_",
-            )
-            if resume.title
-            else f"resume_{resume.id}"
+        buffer, filename = _build_resume_pdf(
+            resume
         )
 
         return FileResponse(
